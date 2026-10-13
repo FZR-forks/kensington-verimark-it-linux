@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Nesswit
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+post_install() {
+  echo 'Enroll a finger with: fprintd-enroll'
+}
+
+# pacman does not run the hook of a removed package, so restart fprintd here.
+# The daemon-reload drops the removed drop-in first.
+post_remove() {
+  systemctl daemon-reload || true
+  systemctl try-restart fprintd.service || true
+  echo 'The pairing file stays in /var/lib/fprint/verimark-it.'
+}

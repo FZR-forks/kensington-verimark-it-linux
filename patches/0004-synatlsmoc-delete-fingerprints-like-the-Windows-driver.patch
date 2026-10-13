@@ -1,0 +1,395 @@
+From 975f4845868e2537b257e24f80d86ab065f66ed2 Mon Sep 17 00:00:00 2001
+From: Nesswit <rishubil@gmail.com>
+Date: Tue, 13 Oct 2026 02:25:40 +0000
+Subject: [PATCH] synatlsmoc: delete fingerprints like the Windows driver
+
+The delete action read the user id at bytes 2-17 of the template info
+reply. Those bytes hold the parent id, which is the all-0xff cache id.
+The user id follows at bytes 18-33. So every delete targeted the cache
+id, and the user object of the template stayed on the reader.
+
+The template info parser now lives in db2_info.c as a pure function,
+so a unit test covers the reply layout without a device.
+
+The delete sequence now follows the Windows driver
+(synaWudfBioUsb123.dll): VCSFW_CMD_DB2_CLEANUP 0x80, get the template
+info, delete only the user object, VCSFW_CMD_DB2_CLEANUP 0x81. The
+reader deletes the templates and payloads of the user with it. Like the
+Windows driver, the driver ignores the reply to 0x80 and 0x81.
+
+The Kensington EP0 transport skips 0x80 and 0x81, because its patch
+does not send DB2 cleanup commands.
+---
+ .../libfprint/drivers/synatlsmoc/db2_info.c   | 49 +++++++++++
+ .../libfprint/drivers/synatlsmoc/db2_info.h   | 35 ++++++++
+ .../libfprint/drivers/synatlsmoc/synatlsmoc.c | 82 +++++++++++++------
+ .../libfprint/drivers/synatlsmoc/synatlsmoc.h |  3 +-
+ libfprint/libfprint/libfprint/meson.build     |  1 +
+ libfprint/libfprint/tests/meson.build         | 14 ++++
+ .../libfprint/tests/test-synatlsmoc-db2.c     | 71 ++++++++++++++++
+ 7 files changed, 229 insertions(+), 26 deletions(-)
+ create mode 100644 libfprint/libfprint/libfprint/drivers/synatlsmoc/db2_info.c
+ create mode 100644 libfprint/libfprint/libfprint/drivers/synatlsmoc/db2_info.h
+ create mode 100644 libfprint/libfprint/tests/test-synatlsmoc-db2.c
+
+diff --git a/libfprint/libfprint/libfprint/drivers/synatlsmoc/db2_info.c b/libfprint/libfprint/libfprint/drivers/synatlsmoc/db2_info.c
+new file mode 100644
+index 0000000..e5665bc
+--- /dev/null
++++ b/libfprint/libfprint/libfprint/drivers/synatlsmoc/db2_info.c
+@@ -0,0 +1,49 @@
++/*
++ * Synaptics Tudor Match-In-Sensor driver for libfprint
++ *
++ * Copyright (c) 2026 Nesswit
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <string.h>
++
++#include "db2_info.h"
++
++#define TEMPLATE_INFO_USER_ID_OFFSET 18
++#define TEMPLATE_INFO_OBJECT_SIZE_OFFSET 46
++
++gboolean
++synatlsmoc_parse_template_info (const guint8 *info,
++                                gsize         info_len,
++                                guint8        user_id[SYNATLSMOC_DB2_ID_SIZE],
++                                guint32      *object_size)
++{
++  if (info == NULL || info_len < SYNATLSMOC_DB2_TEMPLATE_INFO_SIZE)
++    return FALSE;
++
++  memcpy (user_id, info + TEMPLATE_INFO_USER_ID_OFFSET,
++          SYNATLSMOC_DB2_ID_SIZE);
++  if (object_size)
++    {
++      guint32 size_le;
++
++      memcpy (&size_le, info + TEMPLATE_INFO_OBJECT_SIZE_OFFSET,
++              sizeof (size_le));
++      *object_size = GUINT32_FROM_LE (size_le);
++    }
++
++  return TRUE;
++}
+diff --git a/libfprint/libfprint/libfprint/drivers/synatlsmoc/db2_info.h b/libfprint/libfprint/libfprint/drivers/synatlsmoc/db2_info.h
+new file mode 100644
+index 0000000..a7ae008
+--- /dev/null
++++ b/libfprint/libfprint/libfprint/drivers/synatlsmoc/db2_info.h
+@@ -0,0 +1,35 @@
++/*
++ * Synaptics Tudor Match-In-Sensor driver for libfprint
++ *
++ * Copyright (c) 2026 Nesswit
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#pragma once
++
++#include <glib.h>
++
++#define SYNATLSMOC_DB2_ID_SIZE 16
++
++/* Template info payload of VCSFW_CMD_DB2_GET_OBJECT_INFO, after the 2-byte
++ * status: flags (2), parent id (16), user id (16), unknown (12), object
++ * size (u32 LE). The parent id is the all-0xff cache id. */
++#define SYNATLSMOC_DB2_TEMPLATE_INFO_SIZE 50
++
++gboolean synatlsmoc_parse_template_info (const guint8 *info,
++                                         gsize         info_len,
++                                         guint8        user_id[SYNATLSMOC_DB2_ID_SIZE],
++                                         guint32      *object_size);
+diff --git a/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c b/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c
+index 15311c8..73333ad 100644
+--- a/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c
++++ b/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c
+@@ -49,12 +49,15 @@
+ #ifdef USE_SAMPLE_PAIRING_DATA
+ #include "sample_pairing_data.h"
+ #endif
++#include "db2_info.h"
+ #include "sensor_public_keys.h"
+ #include "synatlsmoc.h"
+ #include "tagval.h"
+ #include "tls_session.h"
+ #include "utils.h"
+ 
++G_STATIC_ASSERT (DB2_ID_SIZE == SYNATLSMOC_DB2_ID_SIZE);
++
+ /* Some important notes for this driver */
+ /* WARN: this driver may not work (cannot test it), if the sensor is not once
+  * initialized in Windows */
+@@ -2585,26 +2588,13 @@ recv_db2_get_template_info (FpDevice *device, guint8 *buffer_in, gsize length_in
+     }
+ 
+   DeleteData *data = fpi_ssm_get_data (self->task_ssm);
++  guint32 some_size = 0;
+ 
+-  FpiByteReader reader;
+-  gboolean read_ok = TRUE;
+-
+-  g_autofree guint8 *info_0_1 = NULL, *info_18_33 = NULL, *info_34_45 = NULL;
+-  guint32 some_size;
+-
+-  fpi_byte_reader_init (&reader, buffer_in, length_in);
+-  /* no need to read status again */
+-  read_ok &= fpi_byte_reader_skip (&reader, SENSOR_FW_REPLY_STATUS_HEADER_LEN);
+-  read_ok &= fpi_byte_reader_dup_data (&reader, 2, &info_0_1);
+-  const guint8 *user_id_offset;
+-  read_ok &= fpi_byte_reader_get_data (&reader, DB2_ID_SIZE, &user_id_offset);
+-  if (read_ok)
+-    memcpy (data->user_id, user_id_offset, DB2_ID_SIZE);
+-  read_ok &= fpi_byte_reader_dup_data (&reader, 16, &info_18_33);
+-  read_ok &= fpi_byte_reader_dup_data (&reader, 12, &info_34_45);
+-  read_ok &= fpi_byte_reader_get_uint32_le (&reader, &some_size);
+-
+-  if (!read_ok)
++  if (length_in < SENSOR_FW_REPLY_STATUS_HEADER_LEN ||
++      !synatlsmoc_parse_template_info (
++          buffer_in + SENSOR_FW_REPLY_STATUS_HEADER_LEN,
++          length_in - SENSOR_FW_REPLY_STATUS_HEADER_LEN, data->user_id,
++          &some_size))
+     {
+       fpi_ssm_mark_failed (self->task_ssm,
+                            set_and_report_error (
+@@ -2905,6 +2895,40 @@ send_db2_cleanup (FpiDeviceSynaTlsMoc *self)
+                        expected_resp_size, recv_db2_cleanup);
+ }
+ 
++/* The Windows driver sends VCSFW_CMD_DB2_CLEANUP 0x80 before and 0x81 after
++ * a delete and logs the reply as "background erase control". It ignores a
++ * failure, so this does too. */
++#define DB2_BACKGROUND_ERASE_PAUSE 0x80
++#define DB2_BACKGROUND_ERASE_RESUME 0x81
++
++static void
++recv_db2_background_erase (FpDevice *device, guint8 *buffer_in, gsize length_in, GError *error)
++{
++  FpiDeviceSynaTlsMoc *self = FPI_DEVICE_SYNATLSMOC (device);
++
++  if (error)
++    {
++      fpi_ssm_mark_failed (self->task_ssm, error);
++      return;
++    }
++
++  if (length_in >= SENSOR_FW_REPLY_STATUS_HEADER_LEN)
++    fp_dbg ("Background erase control status: 0x%04x",
++            FP_READ_UINT16_LE (buffer_in));
++
++  fpi_ssm_next_state (self->task_ssm);
++}
++
++static void
++send_db2_background_erase (FpiDeviceSynaTlsMoc *self, guint8 control)
++{
++  guint8 cmd[2] = { VCSFW_CMD_DB2_CLEANUP, control };
++
++  synatlsmoc_exec_cmd (self, FALSE, FALSE, cmd, sizeof (cmd),
++                       SENSOR_FW_REPLY_STATUS_HEADER_LEN,
++                       recv_db2_background_erase);
++}
++
+ /* VCSFW_CMD_DB2_FORMAT ==================================================== */
+ 
+ static void
+@@ -4084,23 +4108,31 @@ synatlsmoc_delete_run_state (FpiSsm *ssm, FpDevice *dev)
+ 
+   switch (fpi_ssm_get_cur_state (ssm))
+     {
++    case DELETE_PAUSE_ERASE:
++      if (synatlsmoc_uses_kensington_transport (self))
++        fpi_ssm_next_state (ssm);
++      else
++        send_db2_background_erase (self, DB2_BACKGROUND_ERASE_PAUSE);
++      break;
+     case DELETE_GET_USER_ID:
+       {
+         send_db2_get_object_info (self, OBJ_TYPE_TEMPLATES,
+                                   delete_ssm_data->template_id);
+         break;
+       }
+-    case DELETE_DELETE_TEMPLATE:
+-      {
+-        send_db2_delete_object (self, OBJ_TYPE_TEMPLATES,
+-                                delete_ssm_data->template_id);
+-        break;
+-      }
+     case DELETE_DELETE_USER:
+       {
++        /* Like the Windows driver, delete only the user object. The reader
++         * deletes the templates and payloads of the user with it. */
+         send_db2_delete_object (self, OBJ_TYPE_USERS, delete_ssm_data->user_id);
+         break;
+       }
++    case DELETE_RESUME_ERASE:
++      if (synatlsmoc_uses_kensington_transport (self))
++        fpi_ssm_next_state (ssm);
++      else
++        send_db2_background_erase (self, DB2_BACKGROUND_ERASE_RESUME);
++      break;
+     }
+ }
+ 
+diff --git a/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.h b/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.h
+index 5428ce3..7317227 100644
+--- a/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.h
++++ b/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.h
+@@ -293,9 +293,10 @@ typedef enum
+ 
+ typedef enum
+ {
++  DELETE_PAUSE_ERASE,
+   DELETE_GET_USER_ID,
+-  DELETE_DELETE_TEMPLATE,
+   DELETE_DELETE_USER,
++  DELETE_RESUME_ERASE,
+   DELETE_NUM_STATES,
+ } DeleteState;
+ 
+diff --git a/libfprint/libfprint/libfprint/meson.build b/libfprint/libfprint/libfprint/meson.build
+index efed38d..9a58f4c 100644
+--- a/libfprint/libfprint/libfprint/meson.build
++++ b/libfprint/libfprint/libfprint/meson.build
+@@ -141,6 +141,7 @@ driver_sources = {
+         [ 'drivers/synaptics/synaptics.c', 'drivers/synaptics/bmkt_message.c' ],
+     'synatlsmoc' :
+         [ 'drivers/synatlsmoc/synatlsmoc.c',
++          'drivers/synatlsmoc/db2_info.c',
+           'drivers/synatlsmoc/kensington_transport.c',
+           'drivers/synatlsmoc/tagval.c',
+           'drivers/synatlsmoc/tls_session.c',
+diff --git a/libfprint/libfprint/tests/meson.build b/libfprint/libfprint/tests/meson.build
+index 5649c3d..9d08b7f 100644
+--- a/libfprint/libfprint/tests/meson.build
++++ b/libfprint/libfprint/tests/meson.build
+@@ -333,6 +333,20 @@ if 'synatlsmoc' in drivers
+     test('synatlsmoc-kensington',
+          synatlsmoc_kensington_test,
+          suite: ['unit-tests'])
++
++    synatlsmoc_db2_test = executable(
++        'test-synatlsmoc-db2',
++        sources: [
++            'test-synatlsmoc-db2.c',
++            '../libfprint/drivers/synatlsmoc/db2_info.c',
++        ],
++        dependencies: [glib_dep],
++        c_args: common_cflags,
++        install: false,
++    )
++    test('synatlsmoc-db2',
++         synatlsmoc_db2_test,
++         suite: ['unit-tests'])
+ endif
+ 
+ # Run udev rule generator with fatal warnings
+diff --git a/libfprint/libfprint/tests/test-synatlsmoc-db2.c b/libfprint/libfprint/tests/test-synatlsmoc-db2.c
+new file mode 100644
+index 0000000..d87e648
+--- /dev/null
++++ b/libfprint/libfprint/tests/test-synatlsmoc-db2.c
+@@ -0,0 +1,71 @@
++/*
++ * Unit tests for the synatlsmoc DB2 response parsers.
++ *
++ * Copyright (c) 2026 Nesswit
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ */
++
++#include <glib.h>
++#include <string.h>
++
++#include "../libfprint/drivers/synatlsmoc/db2_info.h"
++
++/* Shape of a template info reply from a VeriMark IT (047d:8054), status
++ * stripped. The ids are synthetic. */
++static const guint8 template_info[SYNATLSMOC_DB2_TEMPLATE_INFO_SIZE] = {
++  0x00, 0x00,
++  /* parent id: the all-0xff cache id */
++  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
++  /* user id */
++  0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
++  0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
++  /* unknown */
++  0x00, 0x00, 0x00, 0x00, 0x0f, 0x00, 0x00, 0x00,
++  0x00, 0x00, 0x00, 0x00,
++  /* object size: 46784 */
++  0xc0, 0xb6, 0x00, 0x00,
++};
++
++static void
++test_template_info_user_id (void)
++{
++  static const guint8 expected[SYNATLSMOC_DB2_ID_SIZE] = {
++    0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
++    0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
++  };
++  guint8 user_id[SYNATLSMOC_DB2_ID_SIZE] = { 0 };
++  guint32 object_size = 0;
++
++  g_assert_true (synatlsmoc_parse_template_info (template_info,
++                                                 sizeof (template_info),
++                                                 user_id, &object_size));
++  g_assert_cmpmem (user_id, sizeof (user_id), expected, sizeof (expected));
++  g_assert_cmpuint (object_size, ==, 46784);
++}
++
++static void
++test_template_info_too_short (void)
++{
++  guint8 user_id[SYNATLSMOC_DB2_ID_SIZE] = { 0 };
++  guint32 object_size = 0;
++
++  g_assert_false (synatlsmoc_parse_template_info (template_info,
++                                                  sizeof (template_info) - 1,
++                                                  user_id, &object_size));
++}
++
++int
++main (int argc, char **argv)
++{
++  g_test_init (&argc, &argv, NULL);
++  g_test_add_func ("/synatlsmoc/db2/template-info-user-id",
++                   test_template_info_user_id);
++  g_test_add_func ("/synatlsmoc/db2/template-info-too-short",
++                   test_template_info_too_short);
++  return g_test_run ();
++}
+-- 
+2.51.1
+

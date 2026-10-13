@@ -1,0 +1,13 @@
+# Restart fprintd after systemd reloaded the drop-in, so that it loads the
+# installed or upgraded library at once. post_remove covers the removal.
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = usr/lib/verimark-it/*
+Target = usr/lib/systemd/system/fprintd.service.d/verimark-it.conf
+
+[Action]
+Description = Restarting fprintd for the VeriMark library...
+When = PostTransaction
+Exec = /usr/bin/systemctl try-restart fprintd.service

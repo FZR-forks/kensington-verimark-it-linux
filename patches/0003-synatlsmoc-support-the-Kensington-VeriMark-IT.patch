@@ -1,0 +1,118 @@
+From 40f3682269a4787d52d5712cd67b864c4984537d Mon Sep 17 00:00:00 2001
+From: Nesswit <rishubil@gmail.com>
+Date: Tue, 13 Oct 2026 01:56:01 +0000
+Subject: [PATCH] synatlsmoc: support the Kensington VeriMark IT (047d:8054)
+
+The VeriMark IT carries a Synaptics Tudor match-in-sensor chip on the
+standard bulk OUT 0x01, bulk IN 0x81, and interrupt IN 0x83 endpoints,
+so it uses the existing bulk transport. Its Windows driver
+(synaWudfBioUsb123.dll, 6.0.20.1123) also serves 06cb:00d6.
+
+Stock fprintd does not keep fpi-persistent-data. The pairing file in
+SYNA_TLSMOC_PERSISTENT_DATA_FILE was tied to the Desktop EP0 transport,
+so a bulk device would pair again on every open. A new driver_data flag,
+SYNATLSMOC_DRIVER_PERSISTENT_FILE, now selects the pairing file.
+
+The IT firmware completes an enrollment after 7 samples (14 percent per
+sample) and answers get_image_metrics with status 0x0401, like the
+Desktop firmware. These two quirks were tied to the EP0 transport. A new
+flag, SYNATLSMOC_DRIVER_KENSINGTON_MOC, now selects them.
+
+Both Kensington readers set both flags, so the Desktop keeps its
+behaviour.
+---
+ .../libfprint/drivers/synatlsmoc/synatlsmoc.c | 29 +++++++++++++++----
+ .../libfprint/drivers/synatlsmoc/synatlsmoc.h |  5 ++++
+ 2 files changed, 28 insertions(+), 6 deletions(-)
+
+diff --git a/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c b/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c
+index 81d3ce6..15311c8 100644
+--- a/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c
++++ b/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c
+@@ -137,7 +137,13 @@ static const FpIdEntry id_table[] = {
+     // { .vid = SYNAPTICS_VENDOR_ID,  .pid = 0x0169, },
+     { .vid = SYNAPTICS_VENDOR_ID, .pid = 0x016C, },
+     { .vid = KENSINGTON_VENDOR_ID, .pid = 0x00F2,
+-      .driver_data = SYNATLSMOC_DRIVER_KENSINGTON_EP0, },
++      .driver_data = SYNATLSMOC_DRIVER_KENSINGTON_EP0 |
++                     SYNATLSMOC_DRIVER_PERSISTENT_FILE |
++                     SYNATLSMOC_DRIVER_KENSINGTON_MOC, },
++    /* VeriMark IT: the same Tudor sensor on the standard bulk endpoints */
++    { .vid = KENSINGTON_VENDOR_ID, .pid = 0x8054,
++      .driver_data = SYNATLSMOC_DRIVER_PERSISTENT_FILE |
++                     SYNATLSMOC_DRIVER_KENSINGTON_MOC, },
+     { .vid = 0, .pid = 0, .driver_data = 0 }, /* terminating entry */
+ };
+ // clang-format on
+@@ -148,6 +154,13 @@ synatlsmoc_uses_kensington_transport (FpiDeviceSynaTlsMoc *self)
+   return self->transport == SYNATLSMOC_TRANSPORT_KENSINGTON_EP0;
+ }
+ 
++static gboolean
++synatlsmoc_uses_persistent_file (FpiDeviceSynaTlsMoc *self)
++{
++  return (fpi_device_get_driver_data (FP_DEVICE (self)) &
++          SYNATLSMOC_DRIVER_PERSISTENT_FILE) != 0;
++}
++
+ static gboolean
+ synatlsmoc_is_in_bootloader_mode (FpiDeviceSynaTlsMoc *self)
+ {
+@@ -3299,7 +3312,7 @@ store_pairing_data (FpiDeviceSynaTlsMoc *self)
+   {
+     const gchar *persistent_path = g_getenv (SYNATLSMOC_PERSISTENT_DATA_ENV);
+ 
+-    if (synatlsmoc_uses_kensington_transport (self) &&
++    if (synatlsmoc_uses_persistent_file (self) &&
+         persistent_path != NULL && persistent_path[0] != '\0')
+       {
+         g_autofree guchar *blob = NULL;
+@@ -3540,7 +3553,7 @@ fetch_pairing_data (FpiDeviceSynaTlsMoc *self)
+   /* LocalChanges: only load when the file already EXISTS. A missing file means
+    * "not paired yet" and must fall through to automatic first-pairing below,
+    * NOT hard-fail (load_persistent_data_file() errors on ENOENT). */
+-  if (pairing_data == NULL && synatlsmoc_uses_kensington_transport (self) &&
++  if (pairing_data == NULL && synatlsmoc_uses_persistent_file (self) &&
+       persistent_path && persistent_path[0] != '\0' &&
+       g_file_test (persistent_path, G_FILE_TEST_EXISTS))
+     {
+@@ -3755,9 +3768,6 @@ synatlsmoc_open (FpDevice *device)
+     {
+       self->transport = SYNATLSMOC_TRANSPORT_KENSINGTON_EP0;
+       self->usb_interface = SYNATLSMOC_KENSINGTON_INTERFACE;
+-      self->disable_image_metrics = TRUE;
+-      fpi_device_set_nr_enroll_stages (
+-          device, SYNATLSMOC_KENSINGTON_ENROLL_STAGES);
+     }
+   else
+     {
+@@ -3765,6 +3775,13 @@ synatlsmoc_open (FpDevice *device)
+       self->usb_interface = SYNATLSMOC_BULK_INTERFACE;
+     }
+ 
++  if (driver_data & SYNATLSMOC_DRIVER_KENSINGTON_MOC)
++    {
++      self->disable_image_metrics = TRUE;
++      fpi_device_set_nr_enroll_stages (
++          device, SYNATLSMOC_KENSINGTON_ENROLL_STAGES);
++    }
++
+   self->interrupt_cancellable = g_cancellable_new ();
+ 
+   if (!synatlsmoc_uses_kensington_transport (self) &&
+diff --git a/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.h b/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.h
+index f79343b..5428ce3 100644
+--- a/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.h
++++ b/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.h
+@@ -40,6 +40,11 @@ G_DECLARE_FINAL_TYPE (FpiDeviceSynaTlsMoc, fpi_device_synatlsmoc, FPI, DEVICE_SY
+ #define KENSINGTON_VENDOR_ID 0x047d
+ 
+ #define SYNATLSMOC_DRIVER_KENSINGTON_EP0 (1U << 0)
++/* Load and store the pairing in the file that SYNATLSMOC_PERSISTENT_DATA_ENV
++ * names, because stock fprintd does not keep fpi-persistent-data. */
++#define SYNATLSMOC_DRIVER_PERSISTENT_FILE (1U << 1)
++/* Kensington firmware: 7 enroll samples and no image metrics command */
++#define SYNATLSMOC_DRIVER_KENSINGTON_MOC (1U << 2)
+ #define SYNATLSMOC_PERSISTENT_DATA_ENV "SYNA_TLSMOC_PERSISTENT_DATA_FILE"
+ 
+ #define SYNATLSMOC_BULK_INTERFACE 0

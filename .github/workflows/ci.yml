@@ -1,0 +1,30 @@
+# SPDX-FileCopyrightText: 2026 Nesswit
+# SPDX-License-Identifier: GPL-2.0-or-later
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            git gcc meson ninja-build pkgconf shellcheck \
+            libglib2.0-dev libgusb-dev libcairo2-dev libssl-dev
+      - name: Lint
+        run: tests/lint.sh
+      - name: Test install.sh
+        run: tests/install.sh
+      - name: Test the Arch package files
+        run: tests/arch.sh
+      - name: Build and test libfprint
+        run: tests/build.sh

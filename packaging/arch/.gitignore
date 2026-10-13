@@ -1,0 +1,6 @@
+# makepkg and paru output
+/src
+/pkg
+/synaTudorMiS
+/.SRCINFO
+*.pkg.tar.*

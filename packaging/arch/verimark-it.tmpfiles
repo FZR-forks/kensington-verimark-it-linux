@@ -1,0 +1,2 @@
+# The pairing file holds the private key of the pairing.
+d /var/lib/fprint/verimark-it 0700 root root -
