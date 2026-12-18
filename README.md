@@ -4,7 +4,7 @@ Fingerprint login on Linux for the Kensington VeriMark IT USB fingerprint key
 (`047d:8054`).
 
 The project builds libfprint with the `synatlsmoc` driver from
-[vojtapl/synaTudorMiS](https://github.com/vojtapl/synaTudorMiS) and four
+[vojtapl/synaTudorMiS](https://github.com/vojtapl/synaTudorMiS) and five
 patches. A systemd drop-in gives fprintd that library. The packaged libfprint
 stays unchanged. [docs/findings.md](docs/findings.md) describes the protocol.
 
@@ -32,7 +32,7 @@ stays unchanged. [docs/findings.md](docs/findings.md) describes the protocol.
 dependencies, builds the package, and installs it:
 
 ```bash
-git clone https://github.com/rishubil/kensington-verimark-it-linux.git
+git clone https://github.com/FZR-forks/kensington-verimark-it-linux.git
 cd kensington-verimark-it-linux
 paru -Bi packaging/arch    # or, with yay 12 or later: yay -Bi packaging/arch
 ```
@@ -56,7 +56,7 @@ removes the package and keeps the pairing file.
 Get the source:
 
 ```bash
-git clone https://github.com/rishubil/kensington-verimark-it-linux.git
+git clone https://github.com/FZR-forks/kensington-verimark-it-linux.git
 cd kensington-verimark-it-linux
 ```
 
@@ -91,6 +91,35 @@ Use either the Arch package or `install.sh`, not both. The drop-in of
 
 fprintd pairs the reader on the first open. To reuse an existing pairing,
 pass `--pairing FILE` to `install.sh`.
+
+## Faster reader startup
+
+This fork skips the routine USB reset on the VeriMark IT. It releases the
+USB interface after use and keeps the TLS session in the same device object.
+On the next open the driver checks the sensor's session status and sends an
+encrypted event configuration command before reporting success. Each
+authentication still requires a new capture and match. Unplugging the reader
+or restarting fprintd discards the host session.
+
+On Fedora with `/usr/libexec/fprintd`, the optional drop-in below keeps
+fprintd resident after its first use so idle timeouts do not discard the
+session. USB autosuspend remains enabled. Install after the main driver:
+
+```bash
+sudo install -Dm644 packaging/fedora/verimark-keepalive.conf /etc/systemd/system/fprintd.service.d/verimark-keepalive.conf
+sudo systemctl daemon-reload
+sudo systemctl restart fprintd
+```
+
+To undo this optional change, remove only that drop-in and run the two
+systemctl commands again. Do this before uninstalling the driver.
+
+With one enrolled reader and Python GObject bindings installed, run
+`python3 tests/reader-latency.py` and touch the reader when it prints
+`finger-needed`. Compare the first run after restarting fprintd, an immediate
+repeat, and another after USB autosuspend. Times start at the claim request
+and exclude GNOME dialog rendering. Keep fingers off the reader for a
+negative test. It should time out without a match.
 
 ## Enable fingerprint login
 
@@ -158,6 +187,7 @@ tests/build.sh     # patch pins, build, USB ID table, libfprint unit tests
 | `0002` | [SShadowS/verimark-linux-driver](https://github.com/SShadowS/verimark-linux-driver) @ `1239ab8` | Pairing on the first open |
 | `0003` | this project | VeriMark IT support |
 | `0004` | this project | Fingerprint delete that leaves no user object behind |
+| `0005` | FZR-forks | Faster VeriMark IT startup and TLS session reuse |
 
 ## License
 

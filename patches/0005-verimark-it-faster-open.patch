@@ -1,0 +1,150 @@
+diff --git a/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c b/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c
+index 73333ad..73dcf2b 100644
+--- a/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c
++++ b/libfprint/libfprint/libfprint/drivers/synatlsmoc/synatlsmoc.c
+@@ -61,7 +61,6 @@ G_STATIC_ASSERT (DB2_ID_SIZE == SYNATLSMOC_DB2_ID_SIZE);
+ /* Some important notes for this driver */
+ /* WARN: this driver may not work (cannot test it), if the sensor is not once
+  * initialized in Windows */
+-/* WARN: current implementation starts a new TLS session on each device open */
+ 
+ guint8 cache_tuid[] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                         0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+@@ -99,6 +98,7 @@ struct _FpiDeviceSynaTlsMoc
+   SensorPairingData pairing_data;
+   /* NOTE: host/this driver is the client, sensor is server */
+   TlsSession *session;
++  gboolean reset_on_open;
+   gboolean server_established;
+   gboolean cleanup_active;
+   gboolean frame_active;
+@@ -157,6 +157,14 @@ synatlsmoc_uses_kensington_transport (FpiDeviceSynaTlsMoc *self)
+   return self->transport == SYNATLSMOC_TRANSPORT_KENSINGTON_EP0;
+ }
+ 
++static gboolean
++synatlsmoc_is_verimark_it (FpiDeviceSynaTlsMoc *self)
++{
++  GUsbDevice *usb = fpi_device_get_usb_device (FP_DEVICE (self));
++  return g_usb_device_get_vid (usb) == KENSINGTON_VENDOR_ID &&
++         g_usb_device_get_pid (usb) == 0x8054;
++}
++
+ static gboolean
+ synatlsmoc_uses_persistent_file (FpiDeviceSynaTlsMoc *self)
+ {
+@@ -1846,8 +1854,11 @@ synatlsmoc_cancel_cleanup_done (FpiSsm  *ssm,
+   self->enroll_active = FALSE;
+ 
+   if (cleanup_error)
+-    fp_warn ("Sensor cleanup after action failure did not complete: %s",
+-             cleanup_error->message);
++    {
++      self->reset_on_open = TRUE;
++      fp_warn ("Sensor cleanup after action failure did not complete: %s",
++               cleanup_error->message);
++    }
+ 
+   fpi_device_action_error (device, g_steal_pointer (&action_error));
+ }
+@@ -3625,6 +3636,9 @@ synatlsmoc_open_done (FpiSsm *ssm, FpDevice *device, GError *error)
+ 
+   if (error)
+     {
++      g_clear_pointer (&self->session, tls_session_free);
++      g_clear_object (&self->interrupt_cancellable);
++      self->reset_on_open = TRUE;
+       g_usb_device_release_interface (fpi_device_get_usb_device (device),
+                                       self->usb_interface, 0, NULL);
+       synatlsmoc_task_ssm_done (ssm, device, error);
+@@ -3662,8 +3676,8 @@ synatlsmoc_open_run_state (FpiSsm *ssm, FpDevice *dev)
+         }
+       else if (self->session != NULL && self->server_established)
+         {
+-          fp_dbg ("Host and sensor are already in TLS session");
+-          fpi_ssm_mark_completed (ssm);
++          /* Check the encrypted channel before reporting a successful open. */
++          fpi_ssm_jump_to_state (ssm, OPEN_SET_EVENT_MASK);
+         }
+       else
+         { // both not established
+@@ -3808,16 +3822,23 @@ synatlsmoc_open (FpDevice *device)
+ 
+   self->interrupt_cancellable = g_cancellable_new ();
+ 
++  /* Resetting the IT on every claim adds a USB re-enumeration delay. */
+   if (!synatlsmoc_uses_kensington_transport (self) &&
++      (!synatlsmoc_is_verimark_it (self) || self->reset_on_open) &&
+       !g_usb_device_reset (fpi_device_get_usb_device (device), &error))
+     {
++      g_clear_object (&self->interrupt_cancellable);
+       fpi_device_open_complete (device, error);
+       return;
+     }
+ 
++  self->reset_on_open = FALSE;
+   if (!g_usb_device_claim_interface (fpi_device_get_usb_device (device),
+                                      self->usb_interface, 0, &error))
+     {
++      g_clear_object (&self->interrupt_cancellable);
++      g_clear_pointer (&self->session, tls_session_free);
++      self->reset_on_open = TRUE;
+       fpi_device_open_complete (device, error);
+       return;
+     }
+@@ -3857,9 +3878,6 @@ synatlsmoc_close_ssm_done (FpiSsm *ssm, FpDevice *dev, GError *error)
+   FpiDeviceSynaTlsMoc *self = FPI_DEVICE_SYNATLSMOC (dev);
+   g_autoptr (GError) release_error = NULL;
+ 
+-  tls_session_free (self->session);
+-  self->session = NULL;
+-
+   // FIXME: causes errors
+   // free_pairing_data(&self->pairing_data);
+ 
+@@ -3868,6 +3886,11 @@ synatlsmoc_close_ssm_done (FpiSsm *ssm, FpDevice *dev, GError *error)
+       error == NULL)
+     error = g_steal_pointer (&release_error);
+ 
++  if (error)
++    self->reset_on_open = TRUE;
++  if (!synatlsmoc_is_verimark_it (self) || self->reset_on_open)
++    g_clear_pointer (&self->session, tls_session_free);
++
+   synatlsmoc_task_ssm_done (ssm, dev, error);
+ 
+   if (!error)
+@@ -3917,7 +3940,11 @@ synatlsmoc_close_ssm_run_state (FpiSsm *ssm, FpDevice *dev)
+         fpi_ssm_mark_failed (ssm, error);
+       break;
+     case CLOSE_TLS_SESSION_CLOSE:
+-      if (self->session)
++      /* Only retain transport state on this device instance. The event mask
++       * was cleared above, and every verification still starts a new scan. */
++      if (synatlsmoc_is_verimark_it (self) && !self->reset_on_open)
++        fpi_ssm_mark_completed (ssm);
++      else if (self->session)
+         {
+           close_tls_session (self);
+         }
+@@ -4427,10 +4454,20 @@ fpi_device_synatlsmoc_init (FpiDeviceSynaTlsMoc *self)
+   G_DEBUG_HERE ();
+ }
+ 
++static void
++synatlsmoc_finalize (GObject *object)
++{
++  FpiDeviceSynaTlsMoc *self = FPI_DEVICE_SYNATLSMOC (object);
++  g_clear_pointer (&self->session, tls_session_free);
++  g_clear_object (&self->interrupt_cancellable);
++  G_OBJECT_CLASS (fpi_device_synatlsmoc_parent_class)->finalize (object);
++}
++
+ static void
+ fpi_device_synatlsmoc_class_init (FpiDeviceSynaTlsMocClass *klass)
+ {
+   FpDeviceClass *dev_class = FP_DEVICE_CLASS (klass);
++  G_OBJECT_CLASS (klass)->finalize = synatlsmoc_finalize;
+ 
+   dev_class->id = FP_COMPONENT;
+   dev_class->full_name = SYNATLSMOC_DRIVER_FULLNAME;

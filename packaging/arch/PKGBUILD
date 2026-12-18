@@ -4,10 +4,10 @@
 
 pkgname=verimark-it
 pkgver=1.0.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Kensington VeriMark IT fingerprint reader support for fprintd'
 arch=('x86_64')
-url='https://github.com/rishubil/kensington-verimark-it-linux'
+url='https://github.com/FZR-forks/kensington-verimark-it-linux'
 license=('LGPL-2.1-or-later' 'GPL-2.0-or-later')
 depends=('fprintd' 'glib2' 'glibc' 'libgusb' 'openssl')
 makedepends=('git' 'glib2-devel' 'meson')
@@ -19,6 +19,7 @@ _patches=(
   '0002-verimark-self-pairing.patch'
   '0003-synatlsmoc-support-the-Kensington-VeriMark-IT.patch'
   '0004-synatlsmoc-delete-fingerprints-like-the-Windows-driver.patch'
+  '0005-verimark-it-faster-open.patch'
 )
 source=(
   "synaTudorMiS::git+https://github.com/vojtapl/synaTudorMiS.git#commit=$_commit"
@@ -33,6 +34,7 @@ sha256sums=(
   'a382b8caccb2f41cef51ba2da3f9182074953cc6349fa3157de009a7e29c9ef6'
   '736463dbc8a3b5c935af052be084c0ac704aae46f9b7bcc9309dc11a7186ab0f'
   '0b856715165d7098e35dc59ce43237f0ddb83e00beddd9133b46822dd9ab484f'
+  '80ff4c1b8bd5cbab5c92556078da181dc1899e34cc1dd6c8ec3a4cefbf32e105'
   '24af5336a186c90ffde12a19bdbc24053fb10c88f0cc0d128d500da7e3f4a72f'
   '5600e4cf91a0867487bf9084557d09e1987e85bf64e3898ad1f9181bdf38287b'
   'a59e534dd139f99516535ffde4a4ae1d580a7be8cb7c31158d470bfb11d61813'
